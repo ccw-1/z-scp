@@ -47,6 +47,7 @@ static void buf_init(Buf *b) {
     b->len = 0;
     b->data = malloc(b->cap);
     if (b->data) b->data[0] = '\0';
+    else b->cap = 0;   /* every append then becomes a no-op */
 }
 
 static void buf_free(Buf *b) {
@@ -55,22 +56,31 @@ static void buf_free(Buf *b) {
     b->len = b->cap = 0;
 }
 
-static void buf_reserve(Buf *b, size_t extra) {
+/* Grow b to hold extra more bytes.  Returns 1 when there is room, 0 when the
+ * buffer is unusable (initial allocation failed) or realloc failed.  The old
+ * block is kept on failure, so the caller must not write. */
+static int buf_reserve(Buf *b, size_t extra) {
+    if (!b->data) return 0;
+    if (extra > (size_t)-1 - b->len - 1) return 0;   /* overflow guard */
     while (b->len + extra + 1 > b->cap) {
-        b->cap *= 2;
-        b->data = realloc(b->data, b->cap);
+        size_t ncap = b->cap * 2;
+        char *grown = realloc(b->data, ncap);
+        if (!grown) return 0;
+        b->data = grown;
+        b->cap = ncap;
     }
+    return 1;
 }
 
 static void buf_append(Buf *b, const char *s) {
     size_t slen = strlen(s);
-    buf_reserve(b, slen);
+    if (!buf_reserve(b, slen)) return;
     memcpy(b->data + b->len, s, slen + 1);
     b->len += slen;
 }
 
 static void buf_append_n(Buf *b, const char *s, size_t n) {
-    buf_reserve(b, n);
+    if (!buf_reserve(b, n)) return;
     memcpy(b->data + b->len, s, n);
     b->len += n;
     b->data[b->len] = '\0';
@@ -94,7 +104,7 @@ static void buf_append_escaped(Buf *b, const char *src) {
                 u[4] = hexd[(c >> 4) & 0xf]; u[5] = hexd[c & 0xf]; u[6] = '\0';
                 buf_append(b, u);
             } else {
-                buf_reserve(b, 1);
+                if (!buf_reserve(b, 1)) return;
                 b->data[b->len++] = (char)c;
                 b->data[b->len] = '\0';
             }
@@ -130,13 +140,14 @@ static int json_get_string(const char *json, const char *key,
             case 'u': {
                 /* Best-effort \uXXXX → '?' for non-ASCII; ASCII kept. */
                 char hb[5] = {0};
-                memcpy(hb, p + 1, 4);
+                int k = 0;
+                while (k < 4 && p[1 + k]) hb[k] = p[1 + k], k++;
                 unsigned v = 0;
-                if (sscanf(hb, "%x", &v) == 1 && v < 0x80)
+                if (k == 4 && sscanf(hb, "%x", &v) == 1 && v < 0x80)
                     out[i++] = (char)v;
                 else if (i + 1 < outsz)
                     out[i++] = '?';
-                p += 4;
+                p += k;
                 break;
             }
             case '\0': goto done;
@@ -180,6 +191,14 @@ static int json_get_number(const char *json, const char *key, double *out) {
     if (end == p) return 0;
     *out = v;
     return 1;
+}
+
+/* 1 if the key appears in the object at all, so a malformed value can be
+ * reported instead of silently ignored. */
+static int json_has_key(const char *json, const char *key) {
+    char needle[160];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    return strstr(json, needle) != NULL;
 }
 
 /* Extract "id" as raw JSON token (number, string, or null). */
@@ -228,6 +247,7 @@ static const char *find_arguments(const char *req) {
  * ---------------------------------------------------------------------- */
 
 static void send_line(const char *json) {
+    if (!json) return;   /* buffer allocation failed: nothing to send */
     fputs(json, stdout);
     fputc('\n', stdout);
     fflush(stdout);
@@ -243,7 +263,11 @@ static void send_error(const char *id, int code, const char *message) {
     buf_append(&b, ",\"message\":\"");
     buf_append_escaped(&b, message);
     buf_append(&b, "\"}}");
-    send_line(b.data);
+    if (!b.data)
+        send_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":"
+                  "{\"code\":-32603,\"message\":\"out of memory\"}}");
+    else
+        send_line(b.data);
     buf_free(&b);
 }
 
@@ -254,12 +278,17 @@ static void send_result(const char *id, const char *result_json) {
     buf_append(&b, ",\"result\":");
     buf_append(&b, result_json);
     buf_append(&b, "}");
-    send_line(b.data);
+    if (!b.data)
+        send_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":"
+                  "{\"code\":-32603,\"message\":\"out of memory\"}}");
+    else
+        send_line(b.data);
     buf_free(&b);
 }
 
 /* Standard tool result. is_error=1 sets isError:true. */
 static void tool_result(const char *id, const char *text, int is_error) {
+    if (!text) text = "z-scp-mcp: out of memory";
     Buf r; buf_init(&r);
     buf_append(&r, "{\"content\":[{\"type\":\"text\",\"text\":\"");
     buf_append_escaped(&r, text);
@@ -556,7 +585,33 @@ static void handle_transfer(const char *id, const char *args) {
     int recursive = 0, dry_run = 0, verify = 0, smart = 0;
     int meta = 0, reprobe = 0;
     double ccsid_d = 0;
-    int has_ccsid = json_get_number(args, "ccsid", &ccsid_d);
+    long ccsid = 0;
+    int has_ccsid = 0;
+    if (json_get_number(args, "ccsid", &ccsid_d)) {
+        if (ccsid_d != (double)(long)ccsid_d) {
+            send_error(id, -32602, "ccsid must be an integer 0..65535");
+            return;
+        }
+        ccsid = (long)ccsid_d;
+        has_ccsid = 1;
+    } else {
+        /* Accept the number as a string too, since agents often send "1047". */
+        char cs[32] = {0};
+        if (json_get_string(args, "ccsid", cs, sizeof(cs))) {
+            char *end = NULL;
+            errno = 0;
+            long v = strtol(cs, &end, 10);
+            if (errno != 0 || end == cs || *end != '\0') {
+                send_error(id, -32602, "ccsid must be an integer 0..65535");
+                return;
+            }
+            ccsid = v;
+            has_ccsid = 1;
+        } else if (json_has_key(args, "ccsid")) {
+            send_error(id, -32602, "ccsid must be an integer 0..65535");
+            return;
+        }
+    }
 
     json_get_string(args, "source", source, sizeof(source));
     json_get_string(args, "destination", dest, sizeof(dest));
@@ -576,17 +631,16 @@ static void handle_transfer(const char *id, const char *args) {
         send_error(id, -32602, "meta and meta_file are mutually exclusive");
         return;
     }
-    long ccsid = has_ccsid ? (long)ccsid_d : 0;
-    if ((has_ccsid && ccsid_d != (double)ccsid) || ccsid < 0 || ccsid > 65535) {
-        send_error(id, -32602, "ccsid must be an integer 1..65535 (or omit)");
+    if (has_ccsid && (ccsid < 0 || ccsid > 65535)) {
+        send_error(id, -32602, "ccsid must be an integer 0..65535 (or omit)");
         return;
     }
 
     const char *bin = resolve_zscp();
 
-    /* argv: bin + 8 possible flags + --ccsid N + --meta-file F + src + dst */
-    char *argv[16];
-    char ccsid_s[16];
+    /* argv: bin + 8 flags + --ccsid N + --meta-file F + "--" + src + dst */
+    char *argv[20];
+    char ccsid_s[24];
     int ac = 0;
     argv[ac++] = (char *)bin;
     if (recursive) argv[ac++] = "-r";
@@ -601,6 +655,9 @@ static void handle_transfer(const char *id, const char *args) {
     if (meta) argv[ac++] = "--meta";
     if (meta_file[0]) { argv[ac++] = "--meta-file"; argv[ac++] = meta_file; }
     if (reprobe) argv[ac++] = "--reprobe";
+    /* z-scp parses options up to "--", so a source named "--dry-run" or
+     * "-r" stays a path instead of becoming a flag. */
+    argv[ac++] = "--";
     argv[ac++] = source;
     argv[ac++] = dest;
     argv[ac] = NULL;
@@ -614,7 +671,7 @@ static void handle_transfer(const char *id, const char *args) {
              rc, bin);
     buf_append(&txt, head);
     /* echo effective flags for agent visibility */
-    char flags[256];
+    char flags[4200];
     snprintf(flags, sizeof(flags),
              " [recursive=%d dry_run=%d verify=%d smart=%d ccsid=%ld meta=%d%s%s reprobe=%d]\n",
              recursive, dry_run, verify, smart, ccsid, meta,
@@ -676,8 +733,11 @@ static void handle_meta_read(const char *id, const char *args) {
     size_t cap = 65536;
     char *buf = malloc(cap + 1);
     if (!buf) { fclose(f); send_error(id, -32603, "out of memory"); return; }
-    size_t n = fread(buf, 1, cap, f);
-    int truncated = !feof(f);
+    /* Read one byte past the cap: receiving it means more is waiting, and a
+     * file of exactly cap bytes is not reported as truncated. */
+    size_t n = fread(buf, 1, cap + 1, f);
+    int truncated = n > cap;
+    if (truncated) n = cap;
     fclose(f);
     buf[n] = '\0';
     Buf txt; buf_init(&txt);
