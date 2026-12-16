@@ -94,6 +94,7 @@ z-scp -r pok56:/home/user/myproject  ./myproject
 | `--meta` | Read/write `.z-scp-meta.json` alongside the local files |
 | `--meta-file F` | Read/write meta data to/from the explicit file `F` |
 | `--reprobe` | Refresh the cached PAX-header probe for the host |
+| `-h`, `--help` | Print usage and exit 0 |
 
 ---
 

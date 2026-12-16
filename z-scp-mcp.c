@@ -767,6 +767,7 @@ static void handle_help(const char *id, const char *args) {
         "  --meta         read/write .z-scp-meta.json alongside local files\n"
         "  --meta-file F  read/write meta data to/from file F\n"
         "  --reprobe      refresh cached PAX-header probe for the host\n"
+        "  -h, --help     show usage and exit 0\n"
         "\n"
         "Encoding/tagging:\n"
         "  Upload auto-detects EBCDIC-1047 / ISO-8859-1 / binary and tags via\n"

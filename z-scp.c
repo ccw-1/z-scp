@@ -327,17 +327,21 @@ static int ssh_run_discard(const char *host, const char *remote_cmd) {
 
 static void json_escape(const char *s, char *buf, size_t bufsz);
 
-static void cache_path(char *buf, size_t sz) {
+/* Build the cache path.  Returns 0 on success, -1 when there is no usable
+ * home directory.  Without one the cache would land on a predictable shared
+ * path such as /tmp/.zscp_hosts.json, which another user could pre-create. */
+static int cache_path(char *buf, size_t sz) {
     const char *home = getenv("HOME");
-    if (!home) home = "/tmp";
-    snprintf(buf, sz, "%s/.zscp_hosts.json", home);
+    if (!home || !*home) return -1;
+    if (snprintf(buf, sz, "%s/.zscp_hosts.json", home) >= (int)sz) return -1;
+    return 0;
 }
 
 /* Read pax_encoding for host from cache.
  * Returns PAX_ASCII, PAX_EBCDIC, or -1 if not found. */
 static int cache_read(const char *host) {
     char path[512];
-    cache_path(path, sizeof(path));
+    if (cache_path(path, sizeof(path)) != 0) return -1;
     FILE *f = fopen(path, "r");
     if (!f) return -1;
     fseek(f, 0, SEEK_END);
@@ -382,7 +386,7 @@ static int cache_read(const char *host) {
 /* Write or update pax_encoding for host in the cache. */
 static void cache_write(const char *host, pax_enc_t enc) {
     char path[512];
-    cache_path(path, sizeof(path));
+    if (cache_path(path, sizeof(path)) != 0) return;   /* no HOME: no cache */
 
     char *existing = NULL;
     long fsz = 0;
@@ -526,12 +530,27 @@ static int probe_host(const char *host) {
         if (n == 0) break;
         got += n;
     }
+
+    /* Keep reading until EOF.  The header is all the probe needs, but a
+     * transport that propagates our early close to the remote pax makes the
+     * command fail with a broken pipe, and that failure says nothing about
+     * the host.  The cap only bounds a pathological archive. */
+    static const size_t drain_max = 64u << 20;
+    unsigned char sink[8192];
+    size_t drained = 0;
+    while (drained < drain_max && fread(sink, 1, sizeof(sink), p) > 0)
+        drained += sizeof(sink);
     int status = ssh_wait(p, pid);
 
-    if (got < 512 || status != 0) {
-        fprintf(stderr, "z-scp: probe failed (got %zu bytes, status %d)\n",
+    if (got < 512) {
+        fprintf(stderr, "z-scp: probe failed (got %zu bytes of header, status %d)\n",
                 got, status);
         return -1;
+    }
+    if (status != 0) {
+        fprintf(stderr, "z-scp: probe read the header but the remote command "
+                        "exited %d; using the header encoding\n",
+                WIFEXITED(status) ? WEXITSTATUS(status) : status);
     }
 
     pax_enc_t enc = detect_magic(hdr);
@@ -2382,6 +2401,27 @@ static int do_download(const char *remote_host, const char *remote_path,
 }
 
 /* =========================================================================
+ * usage
+ * ====================================================================== */
+
+static void print_usage(FILE *out) {
+    fprintf(out,
+            "Usage: z-scp [options] <source> <destination>\n"
+            "  upload:   z-scp localfile       user@host:/remote/path\n"
+            "  download: z-scp user@host:/remote/path  localfile\n"
+            "Options:\n"
+            "  -r              recursive directory transfer\n"
+            "  --dry-run       show what would be done without transferring\n"
+            "  --verify        after upload, dump first 32 remote bytes via /bin/od\n"
+            "  --ccsid N       force CCSID N for download conversion (not uploads)\n"
+            "  --smart         auto-detect encoding for untagged downloads\n"
+            "  --meta          read/write .z-scp-meta.json alongside local files\n"
+            "  --meta-file F   read/write meta data to/from file F\n"
+            "  --reprobe       refresh cached PAX-header probe for the host\n"
+            "  -h, --help      show this help and exit\n");
+}
+
+/* =========================================================================
  * main
  * ====================================================================== */
 
@@ -2434,6 +2474,10 @@ int main(int argc, char **argv) {
                 return 1;
             }
         }
+        else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            print_usage(stdout);
+            return 0;
+        }
         else if (a[0] == '-' && a[1] != '\0') {
             fprintf(stderr, "z-scp: unknown option '%s'\n", a);
             return 1;
@@ -2448,19 +2492,7 @@ int main(int argc, char **argv) {
     }
 
     if (npos != 2) {
-        fprintf(stderr,
-                "Usage: z-scp [options] <source> <destination>\n"
-                "  upload:   z-scp localfile       user@host:/remote/path\n"
-                "  download: z-scp user@host:/remote/path  localfile\n"
-                "Options:\n"
-                "  -r              recursive directory transfer\n"
-                "  --dry-run       show what would be done without transferring\n"
-                "  --verify        after upload, dump first 32 remote bytes via /bin/od\n"
-                "  --ccsid N       force CCSID N for download conversion\n"
-                "  --smart         auto-detect encoding for untagged downloads\n"
-                "  --meta          read/write .z-scp-meta.json alongside local files\n"
-                "  --meta-file F   read/write meta data to/from file F\n"
-                "  --reprobe       refresh cached PAX-header probe for the host\n");
+        print_usage(stderr);
         return 1;
     }
 
