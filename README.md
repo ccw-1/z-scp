@@ -17,7 +17,10 @@ and `ssh`.
 - Automatic encoding detection (EBCDIC-1047 / ISO-8859-1 / binary)
 - Native z/OS file tagging via `ZOS.taginfo` pax extended header — no
   separate `chtag` pass needed
-- Preserves file mode bits and mtime across transfers
+- Preserves file mode bits and mtime across transfers, and creates empty
+  directories with the source mode
+- Transfers member names of any length the pax `path=` record can carry
+  (z/OS HFS allows 1023 bytes), not just the 255 byte ustar limit
 - **Meta file** (`--meta` / `--meta-file`): captures z/OS-specific per-file
   attributes on download and restores them faithfully on upload, including:
   - CCSID and tag state (T=on / T=off)
@@ -131,12 +134,15 @@ When a file has `T=off`, its tag is recorded but not enforced — z/OS `pax -w`
 does **not** emit `ZOS.taginfo` for it. z-scp has two options:
 
 **`--smart`** — after downloading, runs encoding detection on the local file.
-If every byte scores as valid EBCDIC-1047, the file is rewritten with EBCDIC →
-ASCII conversion.
+If the bytes score as EBCDIC-1047, meaning every byte is in the valid set or
+at least 95 percent of them are, the file is rewritten with EBCDIC to ASCII
+conversion.
 
-> **Note**: `--smart` uses a strict all-bytes test. The EBCDIC newline `0x15`
-> is not in the valid set, so most EBCDIC text files will **not** be
-> auto-converted. Use `--ccsid 1047` or a meta file for known EBCDIC files.
+> **Note**: the EBCDIC newline `0x15` is not in the valid set, so a file that
+> uses it passes only through the 95 percent fallback. Text files with a few
+> stray bytes convert; files that score between roughly 50 and 95 percent, such
+> as binary data, do not. Use `--ccsid 1047` or a meta file when you know the
+> encoding.
 
 **`--ccsid 1047`** — forces EBCDIC → ASCII conversion regardless of what the
 pax stream says.
@@ -304,10 +310,13 @@ z/OS `pax -r` reads `ZOS.taginfo`, `ZOS.extattr`, `ZOS.useraudit`, and
 ## Limitations
 
 - Remote-to-remote transfers are not supported.
+- Remote paths holding control characters are rejected.
+- Directory mtimes are archived but not restored on download, because writing
+  the children moves them again.
 - Only tested against z/OS OpenSSH with `_BPXK_AUTOCVT=ON`.
-- `--smart` detection is unreliable for typical EBCDIC text files due to the
-  `0x15` newline issue; use `--ccsid 1047` or a meta file for known EBCDIC
-  files.
+- `--smart` needs most bytes to score as EBCDIC, so binary data and mixed
+  encodings stay as they are; use `--ccsid 1047` or a meta file for known
+  EBCDIC files.
 - APF authorization requires appropriate filesystem support and privileges; the
   `extattr` round-trip for `a` (APF) may silently fail if the target filesystem
   does not support it.

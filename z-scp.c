@@ -18,7 +18,10 @@
  *   2. Build a pax archive in memory:
  *      - optional 'g' global header with ZOS.extattr / ZOS.useraudit /
  *        ZOS.auditoraudit if the meta file carries non-default values.
- *      - 'x' extended header with "ZOS.taginfo=<is_text> <ccsid>" per file.
+ *      - 'x' extended header with "ZOS.taginfo=<is_text> <ccsid>" per file,
+ *        plus a "path=" record when the member name exceeds the ustar limit.
+ *      - '5' directory header per directory, so empty directories exist and
+ *        carry their source mode.
  *      - ustar file header + content (1047 pre-converted to 819; others as-is).
  *   3. Pipe the archive to: ssh user@host "/bin/pax -r -p p"
  *      z/OS SSH AUTOCVT applies a2e[] to stdin bytes; pax_write() pre-applies
@@ -28,9 +31,12 @@
  *   1. Run: ssh user@host "/bin/pax -w -x pax <files>" and read stdout.
  *      z/OS SSH AUTOCVT applies e2a[] to stdout bytes; pipe_read_block() applies
  *      a2e[] to undo it, recovering the original on-disk bytes.
- *   2. Parse the pax archive: ZOS.taginfo xhdr gives the remote CCSID;
- *      ZOS.extattr / ZOS.useraudit / ZOS.auditoraudit from 'g' headers are
- *      captured and written to the meta file if --meta / --meta-file is given.
+ *   2. Parse the pax archive: ZOS.taginfo xhdr gives the remote CCSID, and
+ *      its "path=" record gives member names beyond the ustar limit.  The
+ *      ZOS.extattr / ZOS.useraudit / ZOS.auditoraudit values from the 'g'
+ *      header apply to every member (z/OS emits one 'g' per archive), so
+ *      they stay in effect until the next 'g'.  They are written to the meta
+ *      file if --meta / --meta-file is given.
  *   3. Write files locally; convert 1047→819 if the remote tag is 1047.
  *
  * Meta file (--meta / --meta-file):
@@ -65,6 +71,7 @@
 #define SMART_MAX_BYTES  (16u << 20)  /* 16 MiB cap for --smart re-scan */
 #define META_MAX_BYTES   (16u << 20)  /* 16 MiB cap for meta JSON (read side) */
 #define CACHE_MAX_BYTES  65536
+#define PAX_PATH_MAX     4096    /* longest member name a path= record carries */
 
 /* =========================================================================
  * Conversion tables  (from cat2.c — round-trip verified)
@@ -193,7 +200,8 @@ static pax_enc_t g_pax_enc = PAX_EBCDIC;
  * ====================================================================== */
 
 /* Append s to out (size outsz, *off = current len) wrapped in single quotes,
- * escaping embedded single quotes as '"'"'.  Returns 0 ok, -1 truncated. */
+ * escaping embedded single quotes as the five byte sequence '"'"''
+ * (close quote, literal quote, reopen quote).  Returns 0 ok, -1 truncated. */
 static int ssh_quote_append(char *out, size_t outsz, size_t *off,
                             const char *s) {
     size_t o = *off;
@@ -201,8 +209,8 @@ static int ssh_quote_append(char *out, size_t outsz, size_t *off,
     out[o++] = '\'';
     for (; *s; s++) {
         if (*s == '\'') {
-            if (o + 4 >= outsz) return -1;
-            memcpy(out + o, "'\"'\"'", 4); o += 4;
+            if (o + 5 >= outsz) return -1;
+            memcpy(out + o, "'\"'\"'", 5); o += 5;
         } else {
             if (o + 1 >= outsz) return -1;
             out[o++] = *s;
@@ -213,6 +221,18 @@ static int ssh_quote_append(char *out, size_t outsz, size_t *off,
     out[o] = '\0';
     *off = o;
     return 0;
+}
+
+/* Reject remote paths holding control characters.  A newline would start a
+ * second command in the remote shell string, and any control byte breaks the
+ * pax member name, even though ssh_quote_append() keeps quotes and spaces
+ * literal. */
+static int remote_path_is_safe(const char *path) {
+    for (; *path; path++) {
+        unsigned char c = (unsigned char)*path;
+        if (c < 0x20 || c == 0x7f) return 0;
+    }
+    return 1;
 }
 
 /* Reject hosts that could smuggle ssh options.  Host travels as one argv
@@ -1077,20 +1097,26 @@ static void set_checksum(unsigned char hdr[512], pax_enc_t enc) {
  * entry, which is exactly what we want (one 'g' per file that needs it).
  */
 /* Append one "LEN KEY=VALUE\n" pax record to xdata (size xdatsz, *xlen used).
+ * LEN counts itself, so the length is found by iterating: once the digit
+ * count settles the computed total matches the printed one.
  * Returns 0 ok, -1 on overflow. */
 static int xhdr_append(char *xdata, size_t xdatsz, int *xlen,
                        const char *key, const char *val) {
-    char tmp[128];
-    int reclen, n = -1;
-    for (reclen = 1; reclen <= 99; reclen++) {
-        n = snprintf(tmp, sizeof(tmp), "%d %s=%s\n", reclen, key, val);
-        if (n == reclen) break;
+    char tmp[PAX_PATH_MAX + 64];
+    int reclen = (int)(strlen(key) + strlen(val) + 3); /* space, '=', newline */
+    if (reclen + 5 >= (int)sizeof(tmp)) return -1;
+    for (int tries = 0; tries < 4; tries++) {
+        int n = snprintf(tmp, sizeof(tmp), "%d %s=%s\n", reclen, key, val);
+        if (n < 0 || n >= (int)sizeof(tmp)) return -1;
+        if (n == reclen) {
+            if (*xlen + n >= (int)xdatsz) return -1;
+            memcpy(xdata + *xlen, tmp, (size_t)n);
+            *xlen += n;
+            return 0;
+        }
+        reclen = n;   /* digits changed the total: recompute once more */
     }
-    if (n != reclen) return -1;
-    if (*xlen + n >= (int)xdatsz) return -1;
-    memcpy(xdata + *xlen, tmp, (size_t)n);
-    *xlen += n;
-    return 0;
+    return -1;
 }
 
 static int write_pax_ghdr(int fd, const meta_entry_t *e, pax_enc_t enc) {
@@ -1137,18 +1163,30 @@ static int write_pax_ghdr(int fd, const meta_entry_t *e, pax_enc_t enc) {
  * write_pax_xhdr: write a PAX 'x' per-file extended header with ZOS.taginfo.
  * Also writes ZOS.taginfo=0 (T=off) when tag_on==0 so pax -r sets T=off.
  */
-static int write_pax_xhdr(int fd, const char *basename,
-                           int ccsid, int tag_on,
-                           pax_enc_t enc, mode_t mode, time_t mtime) {
-    char xdata[128];
-    int  xlen = 0;
-    char val[32];
-    int flag = tag_on ? 1 : 0;
-    int out_ccsid = (ccsid == 65535) ? 65535 : (ccsid ? ccsid : 65535);
-    snprintf(val, sizeof(val), "%d %d", flag, out_ccsid);
-    if (xhdr_append(xdata, sizeof(xdata), &xlen, "ZOS.taginfo", val) != 0)
-        return -1;
+/* Decide how a member name travels in the ustar header.
+ * Returns 1 and sets the name offset and the prefix length when the ustar
+ * prefix/name split fits, 0 when the name needs a pax "path=" record instead,
+ * and -1 when it is too long even for that. */
+static int ustar_layout(const char *name, size_t *name_off, size_t *prefix_len) {
+    size_t alen = strlen(name);
+    *name_off = 0; *prefix_len = 0;
+    if (alen <= 100) return 1;
+    for (size_t i = alen; i > 0; i--) {
+        if (name[i - 1] == '/') {
+            size_t pre = i - 1, rest = alen - i;
+            if (pre <= 155 && rest > 0 && rest <= 100) {
+                *name_off = i; *prefix_len = pre;
+                return 1;
+            }
+        }
+        if (alen - i > 100) break; /* name part only grows toward the front */
+    }
+    return alen < PAX_PATH_MAX ? 0 : -1;
+}
 
+/* Write the 'x' extended header block itself (type 'x', one data block pair). */
+static int write_xhdr_block(int fd, const char *basename, const char *xdata,
+                            int xlen, pax_enc_t enc, mode_t mode, time_t mtime) {
     unsigned char hdr[512];
     memset(hdr, 0, 512);
     snprintf((char *)hdr, 100, "PaxHeader/%.88s", basename);
@@ -1165,6 +1203,27 @@ static int write_pax_xhdr(int fd, const char *basename,
     size_t pad = (512 - (xlen % 512)) % 512;
     if (pad && write_zeros(fd, pad) != 0) return -1;
     return 0;
+}
+
+/* long_name: set when the member name travels in a pax "path=" record.  A
+ * single 'x' header carries both records, because pax applies an extended
+ * header to the next member and two in a row would be ambiguous. */
+static int write_pax_xhdr(int fd, const char *basename,
+                           int ccsid, int tag_on,
+                           pax_enc_t enc, mode_t mode, time_t mtime,
+                           const char *long_name) {
+    char xdata[PAX_PATH_MAX + 128];
+    int  xlen = 0;
+    char val[32];
+    int flag = tag_on ? 1 : 0;
+    int out_ccsid = (ccsid == 65535) ? 65535 : (ccsid ? ccsid : 65535);
+    snprintf(val, sizeof(val), "%d %d", flag, out_ccsid);
+    if (xhdr_append(xdata, sizeof(xdata), &xlen, "ZOS.taginfo", val) != 0)
+        return -1;
+    if (long_name
+            && xhdr_append(xdata, sizeof(xdata), &xlen, "path", long_name) != 0)
+        return -1;
+    return write_xhdr_block(fd, basename, xdata, xlen, enc, mode, mtime);
 }
 
 /*
@@ -1206,27 +1265,23 @@ static int write_pax_file(int fd, const char *path, const char *arcname,
     unsigned char hdr[512];
     memset(hdr, 0, 512);
 
-    /* ustar name + prefix (supports paths >100 chars via prefix/name split) */
+    /* ustar name + prefix; names beyond 255 bytes go in the 'x' header's
+     * path= record (written by upload_one_file) and the ustar name field
+     * carries a prefix of the name as a placeholder. */
     {
-        size_t alen = strlen(arcname);
-        if (alen <= 100) {
-            memcpy(hdr, arcname, alen);
+        size_t alen = strlen(arcname), noff = 0, plen = 0;
+        int lay = ustar_layout(arcname, &noff, &plen);
+        if (lay < 0) {
+            fprintf(stderr, "z-scp: name too long: %s\n", arcname);
+            close(src);
+            return -1;
+        }
+        if (lay == 1 && plen > 0) {
+            memcpy(hdr, arcname + noff, alen - noff);
+            memcpy(hdr + 345, arcname, plen);
         } else {
-            size_t split = 0;
-            for (size_t i = alen; i > 0; i--) {
-                if (arcname[i - 1] == '/') {
-                    size_t pre = i - 1, rest = alen - i;
-                    if (pre <= 155 && rest <= 100 && rest > 0) { split = i; break; }
-                }
-                if (alen - i > 100) break; /* name part only grows toward front */
-            }
-            if (!split) {
-                fprintf(stderr, "z-scp: name too long for ustar: %s\n", arcname);
-                close(src);
-                return -1;
-            }
-            memcpy(hdr, arcname + split, alen - split);
-            memcpy(hdr + 345, arcname, split - 1);
+            size_t n = (lay == 1) ? alen : (alen < 100 ? alen : 100);
+            memcpy(hdr, arcname, n);
         }
     }
     snprintf((char *)hdr + 100,    8, "%07o", (unsigned)(mode & 07777));
@@ -1279,6 +1334,63 @@ static int write_pax_file(int fd, const char *path, const char *arcname,
     return rc;
 }
 
+/*
+ * write_pax_dir: write a ustar '5' directory header.
+ *
+ * Without this header pax -r cannot create a directory that holds no files,
+ * and every directory arrives with the server's default mode instead of the
+ * source mode.  The name carries a trailing slash, as z/OS pax -w emits it.
+ * Directory mtimes are written but not restored on download, because creating
+ * the children afterwards moves the mtime again.
+ */
+static int write_pax_dir(int fd, const char *arcname, mode_t mode,
+                         time_t mtime, pax_enc_t enc) {
+    if (fd < 0) return 0;   /* dry run: --dry-run passes fd -1 */
+
+    char name[4200];
+    if (snprintf(name, sizeof(name), "%s%s", arcname,
+                 (arcname[0] && arcname[strlen(arcname) - 1] == '/') ? "" : "/")
+            >= (int)sizeof(name)) {
+        fprintf(stderr, "z-scp: name too long for pax: %s\n", arcname);
+        return -1;
+    }
+
+    size_t alen = strlen(name), noff = 0, plen = 0;
+    int lay = ustar_layout(name, &noff, &plen);
+    if (lay < 0) {
+        fprintf(stderr, "z-scp: name too long: %s\n", name);
+        return -1;
+    }
+    if (lay == 0) {
+        /* Long directory name: a lone 'x' header with path= carries it. */
+        char xdata[PAX_PATH_MAX + 64];
+        int xlen = 0;
+        if (xhdr_append(xdata, sizeof(xdata), &xlen, "path", name) != 0)
+            return -1;
+        if (write_xhdr_block(fd, name, xdata, xlen, enc, mode, mtime) != 0)
+            return -1;
+    }
+
+    unsigned char hdr[512];
+    memset(hdr, 0, 512);
+    if (lay == 1 && plen > 0) {
+        memcpy(hdr, name + noff, alen - noff);
+        memcpy(hdr + 345, name, plen);
+    } else {
+        size_t n = (lay == 1) ? alen : (alen < 100 ? alen : 100);
+        memcpy(hdr, name, n);
+    }
+    snprintf((char *)hdr + 100,    8, "%07o", (unsigned)(mode & 07777));
+    snprintf((char *)hdr + 108,    8, "%07o", 0);
+    snprintf((char *)hdr + 116,    8, "%07o", 0);
+    snprintf((char *)hdr + 124,   12, "%011o", 0);
+    snprintf((char *)hdr + 136,   12, "%011llo", (unsigned long long)mtime);
+    hdr[156] = '5';
+    memcpy(hdr + 257, "ustar\0" "00", 8);
+    set_checksum(hdr, enc);
+    return pax_write(fd, hdr, 512, enc) == 512 ? 0 : -1;
+}
+
 /* =========================================================================
  * Global flags (set by argument parser, read by transfer functions)
  * ====================================================================== */
@@ -1328,22 +1440,36 @@ static long long parse_octal(const char *s, int len) {
 
 /*
  * xhdr_state_t: accumulates ZOS.* values from 'g' and 'x' headers for one
- * file entry.  Cleared after each regular file ('0') is processed.
- * 'g' values are overridden by 'x' values when both are present.
+ * archive, plus the pax per-file values from the 'x' header.
+ *
+ * 'g' (global) records apply to every following member, so the extattr and
+ * audit fields survive across entries; z/OS pax -w emits exactly one 'g'
+ * per archive, ahead of all per-file 'x' headers.  Only the per-file fields
+ * (taginfo, path) are cleared after each member.
  */
 typedef struct {
     int  ccsid;            /* from ZOS.taginfo in 'x' (0 = absent / T=off) */
     int  tag_on;           /* 1 if ZOS.taginfo=1 seen in 'x' */
+    char path[PAX_PATH_MAX]; /* from pax "path=" in 'x' (long names) */
+    int  has_path;         /* 1 if path holds a usable long name */
     char extattr[5];       /* from ZOS.extattr in 'g' */
     char useraudit[8];     /* from ZOS.useraudit in 'g' */
     char auditoraudit[8];  /* from ZOS.auditoraudit in 'g' */
 } xhdr_state_t;
 
-static void xhdr_state_reset(xhdr_state_t *s) {
+static void xhdr_state_init(xhdr_state_t *s) {
     s->ccsid = 0; s->tag_on = 0;
+    s->path[0] = '\0'; s->has_path = 0;
     strcpy(s->extattr,      "----");
     strcpy(s->useraudit,    "fff");
     strcpy(s->auditoraudit, "---");
+}
+
+/* Clear the per-member fields only.  Global ('g') values stay in effect
+ * until the next 'g' header, as pax requires. */
+static void xhdr_state_clear_member(xhdr_state_t *s) {
+    s->ccsid = 0; s->tag_on = 0;
+    s->path[0] = '\0'; s->has_path = 0;
 }
 
 /*
@@ -1369,7 +1495,17 @@ static void parse_xhdr_fields(const char *data, size_t len,
 
         if (!is_global) {
             /* per-file 'x' header */
-            if (krem > 12 && strncmp(kp, "ZOS.taginfo=", 12) == 0) {
+            if (krem > 5 && strncmp(kp, "path=", 5) == 0) {
+                size_t vlen = j - (k + 5);
+                if (vlen > 0 && vlen < sizeof(s->path)) {
+                    memcpy(s->path, kp + 5, vlen);
+                    s->path[vlen] = '\0';
+                    s->has_path = 1;
+                } else {
+                    fprintf(stderr, "z-scp: warning: pax path= record too long "
+                                    "(%zu bytes), using ustar name\n", vlen);
+                }
+            } else if (krem > 12 && strncmp(kp, "ZOS.taginfo=", 12) == 0) {
                 const char *v = kp + 12;
                 if (*v == '0') {
                     s->tag_on = 0; s->ccsid = 0;
@@ -1394,7 +1530,7 @@ static void parse_xhdr_fields(const char *data, size_t len,
                     memcpy(s->useraudit, kp + 14, vlen);
                     s->useraudit[vlen] = '\0';
                 }
-            } else if (krem > 18 && strncmp(kp, "ZOS.auditoraudit=", 17) == 0) {
+            } else if (krem > 17 && strncmp(kp, "ZOS.auditoraudit=", 17) == 0) {
                 size_t vlen = j - (k + 17);
                 if (vlen > 0 && vlen < sizeof(s->auditoraudit)) {
                     memcpy(s->auditoraudit, kp + 17, vlen);
@@ -1483,6 +1619,24 @@ static void ustar_name(const unsigned char block[PAX_BLOCK],
         snprintf(out, outsz, "%s/%s", prefix, name);
     else
         snprintf(out, outsz, "%s", name);
+}
+
+/* Member name for one archive entry: the 'x' header's "path=" record when
+ * present (pax uses it for names beyond the 255 byte ustar limit, and leaves
+ * the ustar name empty), otherwise the reconstructed ustar name. */
+static void member_name(const xhdr_state_t *xs,
+                        const unsigned char block[PAX_BLOCK],
+                        char *out, size_t outsz) {
+    if (xs->has_path) {
+        /* xs->path holds at most sizeof(xs->path) - 1 bytes, and every
+         * caller passes a buffer that big, so this copy never truncates. */
+        size_t n = strlen(xs->path);
+        if (n >= outsz) n = outsz - 1;
+        memcpy(out, xs->path, n);
+        out[n] = '\0';
+    } else {
+        ustar_name(block, out, outsz);
+    }
 }
 
 /* Apply the archived mode/mtime to a just-written file.  chmod bypasses
@@ -1623,7 +1777,7 @@ static int read_pax_stream(FILE *pipe, const char *dest_path,
                            meta_db_t *meta_db) {
     unsigned char block[PAX_BLOCK];
     xhdr_state_t xs;
-    xhdr_state_reset(&xs);
+    xhdr_state_init(&xs);
     int nfiles = 0, nerrors = 0;
 
     while (1) {
@@ -1680,8 +1834,8 @@ static int read_pax_stream(FILE *pipe, const char *dest_path,
                 const char *bn = strrchr(dest_path, '/');
                 snprintf(rel_path, sizeof(rel_path), "%s", bn ? bn + 1 : dest_path);
             } else {
-                char fullname[512];
-                ustar_name(block, fullname, sizeof(fullname));
+                char fullname[sizeof xs.path];
+                member_name(&xs, block, fullname, sizeof(fullname));
                 const char *rel = fullname;
                 while (*rel == '/') rel++;
                 /* strip remote_root prefix to get the relative path */
@@ -1691,7 +1845,7 @@ static int read_pax_stream(FILE *pipe, const char *dest_path,
                     long long skip = (sz + PAX_BLOCK - 1) / PAX_BLOCK;
                     for (long long b = 0; b < skip; b++)
                         if (pipe_read_block(pipe, block) != 0) return -1;
-                    xhdr_state_reset(&xs);
+                    xhdr_state_clear_member(&xs);
                     nerrors++;
                     continue;
                 }
@@ -1703,7 +1857,7 @@ static int read_pax_stream(FILE *pipe, const char *dest_path,
                     long long skip = (sz + PAX_BLOCK - 1) / PAX_BLOCK;
                     for (long long b = 0; b < skip; b++)
                         if (pipe_read_block(pipe, block) != 0) return -1;
-                    xhdr_state_reset(&xs);
+                    xhdr_state_clear_member(&xs);
                     nerrors++;
                     continue;
                 }
@@ -1719,15 +1873,15 @@ static int read_pax_stream(FILE *pipe, const char *dest_path,
                 if (dest_path) return -1;
             }
 
-            xhdr_state_reset(&xs);
+            xhdr_state_clear_member(&xs);
             if (dest_path) return rc;
             continue;
         }
 
         if (type == '5') {
             if (!dest_path) {
-                char fullname[512];
-                ustar_name(block, fullname, sizeof(fullname));
+                char fullname[sizeof xs.path];
+                member_name(&xs, block, fullname, sizeof(fullname));
                 const char *rel = fullname;
                 while (*rel == '/') rel++;
                 rel = strip_root(rel, remote_root);
@@ -1747,7 +1901,7 @@ static int read_pax_stream(FILE *pipe, const char *dest_path,
                     }
                 }
             }
-            xhdr_state_reset(&xs);
+            xhdr_state_clear_member(&xs);
             continue;
         }
 
@@ -1756,7 +1910,7 @@ static int read_pax_stream(FILE *pipe, const char *dest_path,
         long long nblocks = (sz + PAX_BLOCK - 1) / PAX_BLOCK;
         for (long long b = 0; b < nblocks; b++)
             if (pipe_read_block(pipe, block) != 0) return nfiles > 0 ? 0 : -1;
-        xhdr_state_reset(&xs);
+        xhdr_state_clear_member(&xs);
     }
 
     if (nfiles == 0) {
@@ -1881,8 +2035,13 @@ static int upload_one_file(int fd, const char *local_path,
      * for tag_on=0 (T=off) we emit ZOS.taginfo=0 with the original ccsid */
     int xhdr_ccsid = ccsid ? ccsid : 65535;
 
+    /* Names beyond the ustar limit travel in the same 'x' header. */
+    const char *long_name = NULL;
+    size_t lnoff = 0, lplen = 0;
+    if (ustar_layout(remote_path, &lnoff, &lplen) == 0) long_name = remote_path;
+
     if (write_pax_xhdr(fd, basename, xhdr_ccsid, tag_on,
-                       PAX_EBCDIC, mode, mtime) != 0 ||
+                       PAX_EBCDIC, mode, mtime, long_name) != 0 ||
         write_pax_file(fd, local_path, remote_path, to_ebcdic,
                        PAX_EBCDIC, mode, mtime) != 0)
         return -1;
@@ -1907,6 +2066,7 @@ static int write_pax_tree(int fd, const char *local_dir,
     strlist_t subdirs; subdirs.paths = NULL; subdirs.n = subdirs.cap = 0;
     struct dirent *ent;
     int errors = 0;
+    int emitted_files = 0;
 
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
@@ -1952,6 +2112,14 @@ static int write_pax_tree(int fd, const char *local_dir,
         }
 
         if (S_ISDIR(st.st_mode)) {
+            /* Emit the directory entry now, before its queued recursion runs,
+             * so empty directories exist on the remote side and carry the
+             * source mode. */
+            if (write_pax_dir(fd, remote_path, st.st_mode & 07777,
+                              st.st_mtime, PAX_EBCDIC) != 0) {
+                errors++;
+                continue;
+            }
             char *a = strdup(local_path), *b = strdup(remote_path), *c = strdup(rel_path);
             if (!a || !b || !c) {
                 fprintf(stderr, "z-scp: out of memory\n");
@@ -1975,8 +2143,20 @@ static int write_pax_tree(int fd, const char *local_dir,
         if (upload_one_file(fd, local_path, remote_path, rel_path,
                             &st, meta_db) != 0)
             errors++;
+        else
+            emitted_files++;
     }
     closedir(d);
+
+    /* A source root with no children at all would otherwise produce an empty
+     * archive, so pax -r would create nothing remotely. */
+    if (rel_prefix[0] == '\0' && subdirs.n == 0 && emitted_files == 0) {
+        struct stat rst;
+        if (lstat(local_dir, &rst) == 0 && S_ISDIR(rst.st_mode)
+                && write_pax_dir(fd, remote_dir, rst.st_mode & 07777,
+                                 rst.st_mtime, PAX_EBCDIC) != 0)
+            errors++;
+    }
 
     for (size_t i = 0; i + 2 < subdirs.n; i += 3) {
         errors += write_pax_tree(fd, subdirs.paths[i], subdirs.paths[i+1],
@@ -2301,6 +2481,11 @@ int main(int argc, char **argv) {
     }
     if (!src_remote && !dst_remote) {
         fprintf(stderr, "z-scp: at least one side must be remote (user@host:/path)\n");
+        return 1;
+    }
+    if ((src_remote && !remote_path_is_safe(src_path))
+            || (dst_remote && !remote_path_is_safe(dst_path))) {
+        fprintf(stderr, "z-scp: remote path contains a control character\n");
         return 1;
     }
 
